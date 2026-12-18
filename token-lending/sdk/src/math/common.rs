@@ -10,11 +10,19 @@ pub const WAD: u64 = 1_000_000_000_000_000_000;
 pub const HALF_WAD: u64 = 500_000_000_000_000_000;
 /// Scale for percentages
 pub const PERCENT_SCALER: u64 = 10_000_000_000_000_000;
+/// Scale for basis points
+pub const BPS_SCALER: u64 = 100_000_000_000_000;
 
 /// Try to subtract, return an error on underflow
 pub trait TrySub: Sized {
     /// Subtract
     fn try_sub(self, rhs: Self) -> Result<Self, ProgramError>;
+}
+
+/// Subtract and set to zero on underflow
+pub trait SaturatingSub: Sized {
+    /// Subtract
+    fn saturating_sub(self, rhs: Self) -> Self;
 }
 
 /// Try to subtract, return an error on overflow

@@ -1,9 +1,15 @@
 //! Instruction types
 
+use crate::state::{LendingMarketMetadata, ReserveType};
 use crate::{
     error::LendingError,
-    state::{ReserveConfig, ReserveFees},
+    state::{RateLimiterConfig, ReserveConfig, ReserveFees},
 };
+use bytemuck::bytes_of;
+use std::convert::TryFrom;
+
+use num_traits::FromPrimitive;
+use solana_program::system_program;
 use solana_program::{
     instruction::{AccountMeta, Instruction},
     msg,
@@ -14,7 +20,8 @@ use solana_program::{
 use std::{convert::TryInto, mem::size_of};
 
 /// Instructions supported by the lending program.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+// #[allow(clippy::large_enum_variant)]
 pub enum LendingInstruction {
     // 0
     /// Initializes a new lending market.
@@ -41,9 +48,15 @@ pub enum LendingInstruction {
     ///
     ///   0. `[writable]` Lending market account.
     ///   1. `[signer]` Current owner.
-    SetLendingMarketOwner {
+    SetLendingMarketOwnerAndConfig {
         /// The new owner
         new_owner: Pubkey,
+        /// The new config
+        rate_limiter_config: RateLimiterConfig,
+        /// whitelist liquidator
+        whitelisted_liquidator: Option<Pubkey>,
+        /// The risk authority
+        risk_authority: Pubkey,
     },
 
     // 2
@@ -156,7 +169,7 @@ pub enum LendingInstruction {
     ///
     ///   0. `[writable]` Obligation account.
     ///   1. `[]` Clock sysvar (optional, will be removed soon).
-    ///   .. `[]` Collateral deposit reserve accounts - refreshed, all, in order.
+    ///   .. `[writable]` Collateral deposit reserve accounts - refreshed, all, in order.
     ///   .. `[]` Liquidity borrow reserve accounts - refreshed, all, in order.
     RefreshObligation,
 
@@ -379,6 +392,8 @@ pub enum LendingInstruction {
     UpdateReserveConfig {
         /// Reserve config to update to
         config: ReserveConfig,
+        /// Rate limiter config
+        rate_limiter_config: RateLimiterConfig,
     },
 
     // 17
@@ -438,7 +453,7 @@ pub enum LendingInstruction {
         liquidity_amount: u64,
     },
 
-    // 18
+    // 20
     /// Flash repay reserve liquidity
     //
     /// Accounts expected by this instruction:
@@ -460,6 +475,59 @@ pub enum LendingInstruction {
         /// Index of FlashBorrowReserveLiquidity instruction
         borrow_instruction_index: u8,
     },
+
+    // 21
+    /// Forgive Debt
+    ///
+    /// Accounts expected by this instruction:
+    ///  0. `[writable]` Obligation account - refreshed.
+    ///  1. `[writable]` Reserve account - refreshed.
+    ///  2. `[]` Lending Market account.
+    ///  3. `[signer]` Lending Market owner.
+    ForgiveDebt {
+        /// Amount of debt to forgive
+        liquidity_amount: u64,
+    },
+
+    // 22
+    /// UpdateMarketMetadata
+    ///
+    /// Accounts expected by this instruction:
+    /// 0. `[]` Lending market account.
+    /// 1. `[signer]` Lending market owner.
+    /// 2. `[writable]` Lending market metadata account.
+    /// Must be a pda with seeds [lending_market, "MetaData"]
+    /// 3. `[]` System program
+    UpdateMarketMetadata,
+
+    // 23
+    /// MarkObligationAsClosable
+    ///
+    /// Accounts expected by this instruction
+    /// 0. `[writable]` Obligation account - refreshed.
+    /// 1. `[]` Lending market account.
+    /// 2. `[]` Reserve account - refreshed.
+    /// 3. `[signer]` risk authority of lending market or lending market owner
+    SetObligationCloseabilityStatus {
+        /// Obligation is closable
+        closeable: bool,
+    },
+
+    // 24
+    /// DonateToReserve
+    ///
+    ///   0. `[writable]` Source liquidity token account.
+    ///                     Minted by repay reserve liquidity mint.
+    ///                     $authority can transfer $liquidity_amount.
+    ///   1. `[writable]` Destination reserve liquidity supply SPL Token account.
+    ///   2. `[writable]` Repay reserve account - refreshed.
+    ///   3. `[]` Lending market account.
+    ///   4. `[signer]` User transfer authority ($authority).
+    ///   5. `[]` Token program id.
+    DonateToReserve {
+        /// amount to donate
+        liquidity_amount: u64,
+    },
 }
 
 impl LendingInstruction {
@@ -478,18 +546,40 @@ impl LendingInstruction {
                 }
             }
             1 => {
-                let (new_owner, _rest) = Self::unpack_pubkey(rest)?;
-                Self::SetLendingMarketOwner { new_owner }
+                let (new_owner, rest) = Self::unpack_pubkey(rest)?;
+                let (window_duration, rest) = Self::unpack_u64(rest)?;
+                let (max_outflow, rest) = Self::unpack_u64(rest)?;
+                let (whitelisted_liquidator, rest) = match Self::unpack_u8(rest)? {
+                    (0, rest) => (None, rest),
+                    (1, rest) => {
+                        let (pubkey, rest) = Self::unpack_pubkey(rest)?;
+                        (Some(pubkey), rest)
+                    }
+                    _ => return Err(LendingError::InstructionUnpackError.into()),
+                };
+
+                let (risk_authority, _rest) = Self::unpack_pubkey(rest)?;
+                Self::SetLendingMarketOwnerAndConfig {
+                    new_owner,
+                    rate_limiter_config: RateLimiterConfig {
+                        window_duration,
+                        max_outflow,
+                    },
+                    whitelisted_liquidator,
+                    risk_authority,
+                }
             }
             2 => {
                 let (liquidity_amount, rest) = Self::unpack_u64(rest)?;
                 let (optimal_utilization_rate, rest) = Self::unpack_u8(rest)?;
+                let (max_utilization_rate, rest) = Self::unpack_u8(rest)?;
                 let (loan_to_value_ratio, rest) = Self::unpack_u8(rest)?;
                 let (liquidation_bonus, rest) = Self::unpack_u8(rest)?;
                 let (liquidation_threshold, rest) = Self::unpack_u8(rest)?;
                 let (min_borrow_rate, rest) = Self::unpack_u8(rest)?;
                 let (optimal_borrow_rate, rest) = Self::unpack_u8(rest)?;
                 let (max_borrow_rate, rest) = Self::unpack_u8(rest)?;
+                let (super_max_borrow_rate, rest) = Self::unpack_u64(rest)?;
                 let (borrow_fee_wad, rest) = Self::unpack_u64(rest)?;
                 let (flash_loan_fee_wad, rest) = Self::unpack_u64(rest)?;
                 let (host_fee_percentage, rest) = Self::unpack_u8(rest)?;
@@ -497,17 +587,36 @@ impl LendingInstruction {
                 let (borrow_limit, rest) = Self::unpack_u64(rest)?;
                 let (fee_receiver, rest) = Self::unpack_pubkey(rest)?;
                 let (protocol_liquidation_fee, rest) = Self::unpack_u8(rest)?;
-                let (protocol_take_rate, _rest) = Self::unpack_u8(rest)?;
+                let (protocol_take_rate, rest) = Self::unpack_u8(rest)?;
+                let (added_borrow_weight_bps, rest) = Self::unpack_u64(rest)?;
+                let (asset_type, rest) = Self::unpack_u8(rest)?;
+                let (max_liquidation_bonus, rest) = Self::unpack_u8(rest)?;
+                let (max_liquidation_threshold, rest) = Self::unpack_u8(rest)?;
+                let (scaled_price_offset_bps, rest) = Self::unpack_i64(rest)?;
+                let (extra_oracle_pubkey, rest) = match Self::unpack_u8(rest)? {
+                    (0, rest) => (None, rest),
+                    (1, rest) => {
+                        let (pubkey, rest) = Self::unpack_pubkey(rest)?;
+                        (Some(pubkey), rest)
+                    }
+                    _ => return Err(LendingError::InstructionUnpackError.into()),
+                };
+                let (attributed_borrow_limit_open, rest) = Self::unpack_u64(rest)?;
+                let (attributed_borrow_limit_close, _rest) = Self::unpack_u64(rest)?;
                 Self::InitReserve {
                     liquidity_amount,
                     config: ReserveConfig {
                         optimal_utilization_rate,
+                        max_utilization_rate,
                         loan_to_value_ratio,
                         liquidation_bonus,
+                        max_liquidation_bonus,
                         liquidation_threshold,
+                        max_liquidation_threshold,
                         min_borrow_rate,
                         optimal_borrow_rate,
                         max_borrow_rate,
+                        super_max_borrow_rate,
                         fees: ReserveFees {
                             borrow_fee_wad,
                             flash_loan_fee_wad,
@@ -518,6 +627,12 @@ impl LendingInstruction {
                         fee_receiver,
                         protocol_liquidation_fee,
                         protocol_take_rate,
+                        added_borrow_weight_bps,
+                        reserve_type: ReserveType::from_u8(asset_type).unwrap(),
+                        scaled_price_offset_bps,
+                        extra_oracle_pubkey,
+                        attributed_borrow_limit_open,
+                        attributed_borrow_limit_close,
                     },
                 }
             }
@@ -566,12 +681,14 @@ impl LendingInstruction {
             }
             16 => {
                 let (optimal_utilization_rate, rest) = Self::unpack_u8(rest)?;
+                let (max_utilization_rate, rest) = Self::unpack_u8(rest)?;
                 let (loan_to_value_ratio, rest) = Self::unpack_u8(rest)?;
                 let (liquidation_bonus, rest) = Self::unpack_u8(rest)?;
                 let (liquidation_threshold, rest) = Self::unpack_u8(rest)?;
                 let (min_borrow_rate, rest) = Self::unpack_u8(rest)?;
                 let (optimal_borrow_rate, rest) = Self::unpack_u8(rest)?;
                 let (max_borrow_rate, rest) = Self::unpack_u8(rest)?;
+                let (super_max_borrow_rate, rest) = Self::unpack_u64(rest)?;
                 let (borrow_fee_wad, rest) = Self::unpack_u64(rest)?;
                 let (flash_loan_fee_wad, rest) = Self::unpack_u64(rest)?;
                 let (host_fee_percentage, rest) = Self::unpack_u8(rest)?;
@@ -579,16 +696,38 @@ impl LendingInstruction {
                 let (borrow_limit, rest) = Self::unpack_u64(rest)?;
                 let (fee_receiver, rest) = Self::unpack_pubkey(rest)?;
                 let (protocol_liquidation_fee, rest) = Self::unpack_u8(rest)?;
-                let (protocol_take_rate, _rest) = Self::unpack_u8(rest)?;
+                let (protocol_take_rate, rest) = Self::unpack_u8(rest)?;
+                let (added_borrow_weight_bps, rest) = Self::unpack_u64(rest)?;
+                let (asset_type, rest) = Self::unpack_u8(rest)?;
+                let (max_liquidation_bonus, rest) = Self::unpack_u8(rest)?;
+                let (max_liquidation_threshold, rest) = Self::unpack_u8(rest)?;
+                let (scaled_price_offset_bps, rest) = Self::unpack_i64(rest)?;
+                let (extra_oracle_pubkey, rest) = match Self::unpack_u8(rest)? {
+                    (0, rest) => (None, rest),
+                    (1, rest) => {
+                        let (pubkey, rest) = Self::unpack_pubkey(rest)?;
+                        (Some(pubkey), rest)
+                    }
+                    _ => return Err(LendingError::InstructionUnpackError.into()),
+                };
+                let (attributed_borrow_limit_open, rest) = Self::unpack_u64(rest)?;
+                let (attributed_borrow_limit_close, rest) = Self::unpack_u64(rest)?;
+                let (window_duration, rest) = Self::unpack_u64(rest)?;
+                let (max_outflow, _rest) = Self::unpack_u64(rest)?;
+
                 Self::UpdateReserveConfig {
                     config: ReserveConfig {
                         optimal_utilization_rate,
+                        max_utilization_rate,
                         loan_to_value_ratio,
                         liquidation_bonus,
+                        max_liquidation_bonus,
                         liquidation_threshold,
+                        max_liquidation_threshold,
                         min_borrow_rate,
                         optimal_borrow_rate,
                         max_borrow_rate,
+                        super_max_borrow_rate,
                         fees: ReserveFees {
                             borrow_fee_wad,
                             flash_loan_fee_wad,
@@ -599,6 +738,16 @@ impl LendingInstruction {
                         fee_receiver,
                         protocol_liquidation_fee,
                         protocol_take_rate,
+                        added_borrow_weight_bps,
+                        reserve_type: ReserveType::from_u8(asset_type).unwrap(),
+                        scaled_price_offset_bps,
+                        extra_oracle_pubkey,
+                        attributed_borrow_limit_open,
+                        attributed_borrow_limit_close,
+                    },
+                    rate_limiter_config: RateLimiterConfig {
+                        window_duration,
+                        max_outflow,
                     },
                 }
             }
@@ -619,6 +768,24 @@ impl LendingInstruction {
                     borrow_instruction_index,
                 }
             }
+            21 => {
+                let (liquidity_amount, _rest) = Self::unpack_u64(rest)?;
+                Self::ForgiveDebt { liquidity_amount }
+            }
+            22 => Self::UpdateMarketMetadata,
+            23 => {
+                let (closeable, _rest) = match Self::unpack_u8(rest)? {
+                    (0, rest) => (false, rest),
+                    (1, rest) => (true, rest),
+                    _ => return Err(LendingError::InstructionUnpackError.into()),
+                };
+
+                Self::SetObligationCloseabilityStatus { closeable }
+            }
+            24 => {
+                let (liquidity_amount, _rest) = Self::unpack_u64(rest)?;
+                Self::DonateToReserve { liquidity_amount }
+            }
             _ => {
                 msg!("Instruction cannot be unpacked");
                 return Err(LendingError::InstructionUnpackError.into());
@@ -636,6 +803,20 @@ impl LendingInstruction {
             .get(..8)
             .and_then(|slice| slice.try_into().ok())
             .map(u64::from_le_bytes)
+            .ok_or(LendingError::InstructionUnpackError)?;
+        Ok((value, rest))
+    }
+
+    fn unpack_i64(input: &[u8]) -> Result<(i64, &[u8]), ProgramError> {
+        if input.len() < 8 {
+            msg!("i64 cannot be unpacked");
+            return Err(LendingError::InstructionUnpackError.into());
+        }
+        let (bytes, rest) = input.split_at(8);
+        let value = bytes
+            .get(..8)
+            .and_then(|slice| slice.try_into().ok())
+            .map(i64::from_le_bytes)
             .ok_or(LendingError::InstructionUnpackError)?;
         Ok((value, rest))
     }
@@ -674,7 +855,7 @@ impl LendingInstruction {
             return Err(LendingError::InstructionUnpackError.into());
         }
         let (key, rest) = input.split_at(PUBKEY_BYTES);
-        let pk = Pubkey::new(key);
+        let pk = Pubkey::try_from(key).map_err(|_| LendingError::InstructionUnpackError)?;
         Ok((pk, rest))
     }
 
@@ -690,21 +871,42 @@ impl LendingInstruction {
                 buf.extend_from_slice(owner.as_ref());
                 buf.extend_from_slice(quote_currency.as_ref());
             }
-            Self::SetLendingMarketOwner { new_owner } => {
+            Self::SetLendingMarketOwnerAndConfig {
+                new_owner,
+                rate_limiter_config: config,
+                whitelisted_liquidator,
+                risk_authority,
+            } => {
                 buf.push(1);
                 buf.extend_from_slice(new_owner.as_ref());
+                buf.extend_from_slice(&config.window_duration.to_le_bytes());
+                buf.extend_from_slice(&config.max_outflow.to_le_bytes());
+                match whitelisted_liquidator {
+                    Some(liquidator) => {
+                        buf.push(1);
+                        buf.extend_from_slice(liquidator.as_ref());
+                    }
+                    None => {
+                        buf.push(0);
+                    }
+                };
+                buf.extend_from_slice(risk_authority.as_ref());
             }
             Self::InitReserve {
                 liquidity_amount,
                 config:
                     ReserveConfig {
                         optimal_utilization_rate,
+                        max_utilization_rate,
                         loan_to_value_ratio,
                         liquidation_bonus,
+                        max_liquidation_bonus,
                         liquidation_threshold,
+                        max_liquidation_threshold,
                         min_borrow_rate,
                         optimal_borrow_rate,
                         max_borrow_rate,
+                        super_max_borrow_rate,
                         fees:
                             ReserveFees {
                                 borrow_fee_wad,
@@ -716,17 +918,25 @@ impl LendingInstruction {
                         fee_receiver,
                         protocol_liquidation_fee,
                         protocol_take_rate,
+                        added_borrow_weight_bps: borrow_weight_bps,
+                        reserve_type: asset_type,
+                        scaled_price_offset_bps,
+                        extra_oracle_pubkey,
+                        attributed_borrow_limit_open,
+                        attributed_borrow_limit_close,
                     },
             } => {
                 buf.push(2);
                 buf.extend_from_slice(&liquidity_amount.to_le_bytes());
                 buf.extend_from_slice(&optimal_utilization_rate.to_le_bytes());
+                buf.extend_from_slice(&max_utilization_rate.to_le_bytes());
                 buf.extend_from_slice(&loan_to_value_ratio.to_le_bytes());
                 buf.extend_from_slice(&liquidation_bonus.to_le_bytes());
                 buf.extend_from_slice(&liquidation_threshold.to_le_bytes());
                 buf.extend_from_slice(&min_borrow_rate.to_le_bytes());
                 buf.extend_from_slice(&optimal_borrow_rate.to_le_bytes());
                 buf.extend_from_slice(&max_borrow_rate.to_le_bytes());
+                buf.extend_from_slice(&super_max_borrow_rate.to_le_bytes());
                 buf.extend_from_slice(&borrow_fee_wad.to_le_bytes());
                 buf.extend_from_slice(&flash_loan_fee_wad.to_le_bytes());
                 buf.extend_from_slice(&host_fee_percentage.to_le_bytes());
@@ -735,6 +945,22 @@ impl LendingInstruction {
                 buf.extend_from_slice(&fee_receiver.to_bytes());
                 buf.extend_from_slice(&protocol_liquidation_fee.to_le_bytes());
                 buf.extend_from_slice(&protocol_take_rate.to_le_bytes());
+                buf.extend_from_slice(&borrow_weight_bps.to_le_bytes());
+                buf.extend_from_slice(&(asset_type as u8).to_le_bytes());
+                buf.extend_from_slice(&max_liquidation_bonus.to_le_bytes());
+                buf.extend_from_slice(&max_liquidation_threshold.to_le_bytes());
+                buf.extend_from_slice(&scaled_price_offset_bps.to_le_bytes());
+                match extra_oracle_pubkey {
+                    Some(pubkey) => {
+                        buf.push(1);
+                        buf.extend_from_slice(pubkey.as_ref());
+                    }
+                    None => {
+                        buf.push(0);
+                    }
+                };
+                buf.extend_from_slice(&attributed_borrow_limit_open.to_le_bytes());
+                buf.extend_from_slice(&attributed_borrow_limit_close.to_le_bytes());
             }
             Self::RefreshReserve => {
                 buf.push(3);
@@ -785,15 +1011,20 @@ impl LendingInstruction {
                 buf.push(15);
                 buf.extend_from_slice(&collateral_amount.to_le_bytes());
             }
-            Self::UpdateReserveConfig { config } => {
+            Self::UpdateReserveConfig {
+                config,
+                rate_limiter_config,
+            } => {
                 buf.push(16);
                 buf.extend_from_slice(&config.optimal_utilization_rate.to_le_bytes());
+                buf.extend_from_slice(&config.max_utilization_rate.to_le_bytes());
                 buf.extend_from_slice(&config.loan_to_value_ratio.to_le_bytes());
                 buf.extend_from_slice(&config.liquidation_bonus.to_le_bytes());
                 buf.extend_from_slice(&config.liquidation_threshold.to_le_bytes());
                 buf.extend_from_slice(&config.min_borrow_rate.to_le_bytes());
                 buf.extend_from_slice(&config.optimal_borrow_rate.to_le_bytes());
                 buf.extend_from_slice(&config.max_borrow_rate.to_le_bytes());
+                buf.extend_from_slice(&config.super_max_borrow_rate.to_le_bytes());
                 buf.extend_from_slice(&config.fees.borrow_fee_wad.to_le_bytes());
                 buf.extend_from_slice(&config.fees.flash_loan_fee_wad.to_le_bytes());
                 buf.extend_from_slice(&config.fees.host_fee_percentage.to_le_bytes());
@@ -802,6 +1033,24 @@ impl LendingInstruction {
                 buf.extend_from_slice(&config.fee_receiver.to_bytes());
                 buf.extend_from_slice(&config.protocol_liquidation_fee.to_le_bytes());
                 buf.extend_from_slice(&config.protocol_take_rate.to_le_bytes());
+                buf.extend_from_slice(&config.added_borrow_weight_bps.to_le_bytes());
+                buf.extend_from_slice(&(config.reserve_type as u8).to_le_bytes());
+                buf.extend_from_slice(&config.max_liquidation_bonus.to_le_bytes());
+                buf.extend_from_slice(&config.max_liquidation_threshold.to_le_bytes());
+                buf.extend_from_slice(&config.scaled_price_offset_bps.to_le_bytes());
+                match config.extra_oracle_pubkey {
+                    Some(pubkey) => {
+                        buf.push(1);
+                        buf.extend_from_slice(pubkey.as_ref());
+                    }
+                    None => {
+                        buf.push(0);
+                    }
+                };
+                buf.extend_from_slice(&config.attributed_borrow_limit_open.to_le_bytes());
+                buf.extend_from_slice(&config.attributed_borrow_limit_close.to_le_bytes());
+                buf.extend_from_slice(&rate_limiter_config.window_duration.to_le_bytes());
+                buf.extend_from_slice(&rate_limiter_config.max_outflow.to_le_bytes());
             }
             Self::LiquidateObligationAndRedeemReserveCollateral { liquidity_amount } => {
                 buf.push(17);
@@ -821,6 +1070,20 @@ impl LendingInstruction {
                 buf.push(20);
                 buf.extend_from_slice(&liquidity_amount.to_le_bytes());
                 buf.extend_from_slice(&borrow_instruction_index.to_le_bytes());
+            }
+            Self::ForgiveDebt { liquidity_amount } => {
+                buf.push(21);
+                buf.extend_from_slice(&liquidity_amount.to_le_bytes());
+            }
+            // special handling for this instruction, bc the instruction is too big to deserialize
+            Self::UpdateMarketMetadata => {}
+            Self::SetObligationCloseabilityStatus { closeable } => {
+                buf.push(23);
+                buf.extend_from_slice(&(closeable as u8).to_le_bytes());
+            }
+            Self::DonateToReserve { liquidity_amount } => {
+                buf.push(24);
+                buf.extend_from_slice(&liquidity_amount.to_le_bytes());
             }
         }
         buf
@@ -854,11 +1117,14 @@ pub fn init_lending_market(
 }
 
 /// Creates a 'SetLendingMarketOwner' instruction.
-pub fn set_lending_market_owner(
+pub fn set_lending_market_owner_and_config(
     program_id: Pubkey,
     lending_market_pubkey: Pubkey,
     lending_market_owner: Pubkey,
     new_owner: Pubkey,
+    rate_limiter_config: RateLimiterConfig,
+    whitelisted_liquidator: Option<Pubkey>,
+    risk_authority: Pubkey,
 ) -> Instruction {
     Instruction {
         program_id,
@@ -866,7 +1132,13 @@ pub fn set_lending_market_owner(
             AccountMeta::new(lending_market_pubkey, false),
             AccountMeta::new_readonly(lending_market_owner, true),
         ],
-        data: LendingInstruction::SetLendingMarketOwner { new_owner }.pack(),
+        data: LendingInstruction::SetLendingMarketOwnerAndConfig {
+            new_owner,
+            rate_limiter_config,
+            whitelisted_liquidator,
+            risk_authority,
+        }
+        .pack(),
     }
 }
 
@@ -894,7 +1166,7 @@ pub fn init_reserve(
         &[&lending_market_pubkey.to_bytes()[..PUBKEY_BYTES]],
         &program_id,
     );
-    let accounts = vec![
+    let mut accounts = vec![
         AccountMeta::new(source_liquidity_pubkey, false),
         AccountMeta::new(destination_collateral_pubkey, false),
         AccountMeta::new(reserve_pubkey, false),
@@ -913,6 +1185,11 @@ pub fn init_reserve(
         AccountMeta::new_readonly(sysvar::rent::id(), false),
         AccountMeta::new_readonly(spl_token::id(), false),
     ];
+
+    if let Some(extra_oracle_pubkey) = config.extra_oracle_pubkey {
+        accounts.push(AccountMeta::new_readonly(extra_oracle_pubkey, false));
+    }
+
     Instruction {
         program_id,
         accounts,
@@ -930,12 +1207,18 @@ pub fn refresh_reserve(
     reserve_pubkey: Pubkey,
     reserve_liquidity_pyth_oracle_pubkey: Pubkey,
     reserve_liquidity_switchboard_oracle_pubkey: Pubkey,
+    extra_oracle_pubkey: Option<Pubkey>,
 ) -> Instruction {
-    let accounts = vec![
+    let mut accounts = vec![
         AccountMeta::new(reserve_pubkey, false),
         AccountMeta::new_readonly(reserve_liquidity_pyth_oracle_pubkey, false),
         AccountMeta::new_readonly(reserve_liquidity_switchboard_oracle_pubkey, false),
     ];
+
+    if let Some(extra_oracle_pubkey) = extra_oracle_pubkey {
+        accounts.push(AccountMeta::new_readonly(extra_oracle_pubkey, false));
+    }
+
     Instruction {
         program_id,
         accounts,
@@ -1002,7 +1285,7 @@ pub fn redeem_reserve_collateral(
             AccountMeta::new(reserve_pubkey, false),
             AccountMeta::new(reserve_collateral_mint_pubkey, false),
             AccountMeta::new(reserve_liquidity_supply_pubkey, false),
-            AccountMeta::new_readonly(lending_market_pubkey, false),
+            AccountMeta::new(lending_market_pubkey, false),
             AccountMeta::new_readonly(lending_market_authority_pubkey, false),
             AccountMeta::new_readonly(user_transfer_authority_pubkey, true),
             AccountMeta::new_readonly(spl_token::id(), false),
@@ -1043,7 +1326,7 @@ pub fn refresh_obligation(
     accounts.extend(
         reserve_pubkeys
             .into_iter()
-            .map(|pubkey| AccountMeta::new_readonly(pubkey, false)),
+            .map(|pubkey| AccountMeta::new(pubkey, false)),
     );
     Instruction {
         program_id,
@@ -1143,27 +1426,37 @@ pub fn withdraw_obligation_collateral_and_redeem_reserve_collateral(
     reserve_liquidity_supply_pubkey: Pubkey,
     obligation_owner_pubkey: Pubkey,
     user_transfer_authority_pubkey: Pubkey,
+    collateral_reserves: Vec<Pubkey>,
 ) -> Instruction {
     let (lending_market_authority_pubkey, _bump_seed) = Pubkey::find_program_address(
         &[&lending_market_pubkey.to_bytes()[..PUBKEY_BYTES]],
         &program_id,
     );
+
+    let mut accounts = vec![
+        AccountMeta::new(source_collateral_pubkey, false),
+        AccountMeta::new(destination_collateral_pubkey, false),
+        AccountMeta::new(withdraw_reserve_pubkey, false),
+        AccountMeta::new(obligation_pubkey, false),
+        AccountMeta::new(lending_market_pubkey, false),
+        AccountMeta::new_readonly(lending_market_authority_pubkey, false),
+        AccountMeta::new(destination_liquidity_pubkey, false),
+        AccountMeta::new(reserve_collateral_mint_pubkey, false),
+        AccountMeta::new(reserve_liquidity_supply_pubkey, false),
+        AccountMeta::new_readonly(obligation_owner_pubkey, true),
+        AccountMeta::new_readonly(user_transfer_authority_pubkey, true),
+        AccountMeta::new_readonly(spl_token::id(), false),
+    ];
+
+    accounts.extend(
+        collateral_reserves
+            .into_iter()
+            .map(|pubkey| AccountMeta::new(pubkey, false)),
+    );
+
     Instruction {
         program_id,
-        accounts: vec![
-            AccountMeta::new(source_collateral_pubkey, false),
-            AccountMeta::new(destination_collateral_pubkey, false),
-            AccountMeta::new(withdraw_reserve_pubkey, false),
-            AccountMeta::new(obligation_pubkey, false),
-            AccountMeta::new_readonly(lending_market_pubkey, false),
-            AccountMeta::new_readonly(lending_market_authority_pubkey, false),
-            AccountMeta::new(destination_liquidity_pubkey, false),
-            AccountMeta::new(reserve_collateral_mint_pubkey, false),
-            AccountMeta::new(reserve_liquidity_supply_pubkey, false),
-            AccountMeta::new_readonly(obligation_owner_pubkey, true),
-            AccountMeta::new_readonly(user_transfer_authority_pubkey, true),
-            AccountMeta::new_readonly(spl_token::id(), false),
-        ],
+        accounts,
         data: LendingInstruction::WithdrawObligationCollateralAndRedeemReserveCollateral {
             collateral_amount,
         }
@@ -1182,23 +1475,33 @@ pub fn withdraw_obligation_collateral(
     obligation_pubkey: Pubkey,
     lending_market_pubkey: Pubkey,
     obligation_owner_pubkey: Pubkey,
+    collateral_reserves: Vec<Pubkey>,
 ) -> Instruction {
     let (lending_market_authority_pubkey, _bump_seed) = Pubkey::find_program_address(
         &[&lending_market_pubkey.to_bytes()[..PUBKEY_BYTES]],
         &program_id,
     );
+
+    let mut accounts = vec![
+        AccountMeta::new(source_collateral_pubkey, false),
+        AccountMeta::new(destination_collateral_pubkey, false),
+        AccountMeta::new_readonly(withdraw_reserve_pubkey, false),
+        AccountMeta::new(obligation_pubkey, false),
+        AccountMeta::new_readonly(lending_market_pubkey, false),
+        AccountMeta::new_readonly(lending_market_authority_pubkey, false),
+        AccountMeta::new_readonly(obligation_owner_pubkey, true),
+        AccountMeta::new_readonly(spl_token::id(), false),
+    ];
+
+    accounts.extend(
+        collateral_reserves
+            .into_iter()
+            .map(|pubkey| AccountMeta::new(pubkey, false)),
+    );
+
     Instruction {
         program_id,
-        accounts: vec![
-            AccountMeta::new(source_collateral_pubkey, false),
-            AccountMeta::new(destination_collateral_pubkey, false),
-            AccountMeta::new_readonly(withdraw_reserve_pubkey, false),
-            AccountMeta::new(obligation_pubkey, false),
-            AccountMeta::new_readonly(lending_market_pubkey, false),
-            AccountMeta::new_readonly(lending_market_authority_pubkey, false),
-            AccountMeta::new_readonly(obligation_owner_pubkey, true),
-            AccountMeta::new_readonly(spl_token::id(), false),
-        ],
+        accounts,
         data: LendingInstruction::WithdrawObligationCollateral { collateral_amount }.pack(),
     }
 }
@@ -1215,6 +1518,7 @@ pub fn borrow_obligation_liquidity(
     obligation_pubkey: Pubkey,
     lending_market_pubkey: Pubkey,
     obligation_owner_pubkey: Pubkey,
+    collateral_reserves: Vec<Pubkey>,
     host_fee_receiver_pubkey: Option<Pubkey>,
 ) -> Instruction {
     let (lending_market_authority_pubkey, _bump_seed) = Pubkey::find_program_address(
@@ -1227,11 +1531,15 @@ pub fn borrow_obligation_liquidity(
         AccountMeta::new(borrow_reserve_pubkey, false),
         AccountMeta::new(borrow_reserve_liquidity_fee_receiver_pubkey, false),
         AccountMeta::new(obligation_pubkey, false),
-        AccountMeta::new_readonly(lending_market_pubkey, false),
+        AccountMeta::new(lending_market_pubkey, false),
         AccountMeta::new_readonly(lending_market_authority_pubkey, false),
         AccountMeta::new_readonly(obligation_owner_pubkey, true),
         AccountMeta::new_readonly(spl_token::id(), false),
     ];
+    for collateral_reserve in collateral_reserves {
+        accounts.push(AccountMeta::new(collateral_reserve, false));
+    }
+
     if let Some(host_fee_receiver_pubkey) = host_fee_receiver_pubkey {
         accounts.push(AccountMeta::new(host_fee_receiver_pubkey, false));
     }
@@ -1312,6 +1620,7 @@ pub fn liquidate_obligation(
 pub fn update_reserve_config(
     program_id: Pubkey,
     config: ReserveConfig,
+    rate_limiter_config: RateLimiterConfig,
     reserve_pubkey: Pubkey,
     lending_market_pubkey: Pubkey,
     lending_market_owner_pubkey: Pubkey,
@@ -1323,7 +1632,7 @@ pub fn update_reserve_config(
         &[&lending_market_pubkey.to_bytes()[..PUBKEY_BYTES]],
         &program_id,
     );
-    let accounts = vec![
+    let mut accounts = vec![
         AccountMeta::new(reserve_pubkey, false),
         AccountMeta::new_readonly(lending_market_pubkey, false),
         AccountMeta::new_readonly(lending_market_authority_pubkey, false),
@@ -1332,10 +1641,19 @@ pub fn update_reserve_config(
         AccountMeta::new_readonly(pyth_price_pubkey, false),
         AccountMeta::new_readonly(switchboard_feed_pubkey, false),
     ];
+
+    if let Some(extra_oracle_pubkey) = config.extra_oracle_pubkey {
+        accounts.push(AccountMeta::new_readonly(extra_oracle_pubkey, false));
+    }
+
     Instruction {
         program_id,
         accounts,
-        data: LendingInstruction::UpdateReserveConfig { config }.pack(),
+        data: LendingInstruction::UpdateReserveConfig {
+            config,
+            rate_limiter_config,
+        }
+        .pack(),
     }
 }
 
@@ -1376,7 +1694,7 @@ pub fn liquidate_obligation_and_redeem_reserve_collateral(
             AccountMeta::new(withdraw_reserve_liquidity_supply_pubkey, false),
             AccountMeta::new(withdraw_reserve_liquidity_fee_receiver_pubkey, false),
             AccountMeta::new(obligation_pubkey, false),
-            AccountMeta::new_readonly(lending_market_pubkey, false),
+            AccountMeta::new(lending_market_pubkey, false),
             AccountMeta::new_readonly(lending_market_authority_pubkey, false),
             AccountMeta::new_readonly(user_transfer_authority_pubkey, true),
             AccountMeta::new_readonly(spl_token::id(), false),
@@ -1477,5 +1795,430 @@ pub fn flash_repay_reserve_liquidity(
             borrow_instruction_index,
         }
         .pack(),
+    }
+}
+
+/// Creates a `ForgiveDebt` instruction
+pub fn forgive_debt(
+    program_id: Pubkey,
+    liquidity_amount: u64,
+    reserve_pubkey: Pubkey,
+    obligation_pubkey: Pubkey,
+    lending_market_pubkey: Pubkey,
+    lending_market_owner: Pubkey,
+) -> Instruction {
+    Instruction {
+        program_id,
+        accounts: vec![
+            AccountMeta::new(obligation_pubkey, false),
+            AccountMeta::new(reserve_pubkey, false),
+            AccountMeta::new_readonly(lending_market_pubkey, false),
+            AccountMeta::new_readonly(lending_market_owner, true),
+        ],
+        data: LendingInstruction::ForgiveDebt { liquidity_amount }.pack(),
+    }
+}
+
+/// Creates a `UpdateMarketMetadata` instruction
+pub fn update_market_metadata(
+    program_id: Pubkey,
+    mut metadata: LendingMarketMetadata,
+    lending_market_pubkey: Pubkey,
+    lending_market_owner: Pubkey,
+) -> Instruction {
+    let (lending_market_metadata_pubkey, bump_seed) = Pubkey::find_program_address(
+        &[
+            &lending_market_pubkey.to_bytes()[..PUBKEY_BYTES],
+            b"MetaData",
+        ],
+        &program_id,
+    );
+
+    metadata.bump_seed = bump_seed;
+
+    let mut data = [0u8; 1 + std::mem::size_of::<LendingMarketMetadata>()];
+    data[0] = 22;
+    data[1..].copy_from_slice(bytes_of(&metadata));
+
+    Instruction {
+        program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(lending_market_pubkey, false),
+            AccountMeta::new(lending_market_owner, true),
+            AccountMeta::new(lending_market_metadata_pubkey, false),
+            AccountMeta::new_readonly(system_program::id(), false),
+        ],
+        data: data.to_vec(),
+    }
+}
+
+/// Creates a `MarkObligationAsClosable` instruction
+pub fn set_obligation_closeability_status(
+    program_id: Pubkey,
+    obligation_pubkey: Pubkey,
+    reserve_pubkey: Pubkey,
+    lending_market_pubkey: Pubkey,
+    risk_authority: Pubkey,
+    closeable: bool,
+) -> Instruction {
+    Instruction {
+        program_id,
+        accounts: vec![
+            AccountMeta::new(obligation_pubkey, false),
+            AccountMeta::new_readonly(lending_market_pubkey, false),
+            AccountMeta::new_readonly(reserve_pubkey, false),
+            AccountMeta::new_readonly(risk_authority, true),
+        ],
+        data: LendingInstruction::SetObligationCloseabilityStatus { closeable }.pack(),
+    }
+}
+
+/// Creates a `DonateToReserve` instruction
+pub fn donate_to_reserve(
+    program_id: Pubkey,
+    liquidity_amount: u64,
+    source_liquidity_pubkey: Pubkey,
+    destination_liquidity_pubkey: Pubkey,
+    reserve_pubkey: Pubkey,
+    lending_market_pubkey: Pubkey,
+    user_transfer_authority_pubkey: Pubkey,
+) -> Instruction {
+    Instruction {
+        program_id,
+        accounts: vec![
+            AccountMeta::new(source_liquidity_pubkey, false),
+            AccountMeta::new(destination_liquidity_pubkey, false),
+            AccountMeta::new(reserve_pubkey, false),
+            AccountMeta::new_readonly(lending_market_pubkey, false),
+            AccountMeta::new_readonly(user_transfer_authority_pubkey, true),
+            AccountMeta::new_readonly(spl_token::id(), false),
+        ],
+        data: LendingInstruction::DonateToReserve { liquidity_amount }.pack(),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use rand::Rng;
+
+    #[test]
+    fn pack_and_unpack_instructions() {
+        let mut rng = rand::thread_rng();
+
+        for _ in 0..100 {
+            {
+                let instruction = LendingInstruction::InitLendingMarket {
+                    owner: Pubkey::new_unique(),
+                    quote_currency: [rng.gen::<u8>(); 32],
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // set lending market owner and config
+            {
+                let instruction = LendingInstruction::SetLendingMarketOwnerAndConfig {
+                    new_owner: Pubkey::new_unique(),
+                    rate_limiter_config: RateLimiterConfig {
+                        window_duration: rng.gen::<u64>(),
+                        max_outflow: rng.gen::<u64>(),
+                    },
+                    whitelisted_liquidator: if rng.gen_bool(0.5) {
+                        None
+                    } else {
+                        Some(Pubkey::new_unique())
+                    },
+                    risk_authority: Pubkey::new_unique(),
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            {
+                let instruction = LendingInstruction::InitReserve {
+                    liquidity_amount: rng.gen::<u64>(),
+                    config: ReserveConfig {
+                        optimal_utilization_rate: rng.gen::<u8>(),
+                        max_utilization_rate: rng.gen::<u8>(),
+                        loan_to_value_ratio: rng.gen::<u8>(),
+                        liquidation_bonus: rng.gen::<u8>(),
+                        max_liquidation_bonus: rng.gen::<u8>(),
+                        liquidation_threshold: rng.gen::<u8>(),
+                        max_liquidation_threshold: rng.gen::<u8>(),
+                        min_borrow_rate: rng.gen::<u8>(),
+                        optimal_borrow_rate: rng.gen::<u8>(),
+                        max_borrow_rate: rng.gen::<u8>(),
+                        super_max_borrow_rate: rng.gen::<u64>(),
+                        fees: ReserveFees {
+                            borrow_fee_wad: rng.gen::<u64>(),
+                            flash_loan_fee_wad: rng.gen::<u64>(),
+                            host_fee_percentage: rng.gen::<u8>(),
+                        },
+                        deposit_limit: rng.gen::<u64>(),
+                        borrow_limit: rng.gen::<u64>(),
+                        fee_receiver: Pubkey::new_unique(),
+                        protocol_liquidation_fee: rng.gen::<u8>(),
+                        protocol_take_rate: rng.gen::<u8>(),
+                        added_borrow_weight_bps: rng.gen::<u64>(),
+                        reserve_type: ReserveType::from_u8(rng.gen::<u8>() % 2).unwrap(),
+                        scaled_price_offset_bps: rng.gen(),
+                        extra_oracle_pubkey: if rng.gen_bool(0.5) {
+                            None
+                        } else {
+                            Some(Pubkey::new_unique())
+                        },
+                        attributed_borrow_limit_open: rng.gen(),
+                        attributed_borrow_limit_close: rng.gen(),
+                    },
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // refresh reserve
+            {
+                let instruction = LendingInstruction::RefreshReserve;
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // deposit reserve liquidity
+            {
+                let instruction = LendingInstruction::DepositReserveLiquidity {
+                    liquidity_amount: rng.gen::<u64>(),
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // redeem reserve collateral
+            {
+                let instruction = LendingInstruction::RedeemReserveCollateral {
+                    collateral_amount: rng.gen::<u64>(),
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // init obligation
+            {
+                let instruction = LendingInstruction::InitObligation;
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // refresh obligation
+            {
+                let instruction = LendingInstruction::RefreshObligation;
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // deposit obligation collateral
+            {
+                let instruction = LendingInstruction::DepositObligationCollateral {
+                    collateral_amount: rng.gen::<u64>(),
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // borrow obligation liquidity
+            {
+                let instruction = LendingInstruction::BorrowObligationLiquidity {
+                    liquidity_amount: rng.gen::<u64>(),
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // repay obligation liquidity
+            {
+                let instruction = LendingInstruction::RepayObligationLiquidity {
+                    liquidity_amount: rng.gen::<u64>(),
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // liquidate obligation
+            {
+                let instruction = LendingInstruction::LiquidateObligation {
+                    liquidity_amount: rng.gen::<u64>(),
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // flash loan
+            {
+                let instruction = LendingInstruction::FlashLoan {
+                    amount: rng.gen::<u64>(),
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // deposit reserve liquidity and obligation collateral
+            {
+                let instruction =
+                    LendingInstruction::DepositReserveLiquidityAndObligationCollateral {
+                        liquidity_amount: rng.gen::<u64>(),
+                    };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // withdraw obligation collateral and redeem reserve collateral
+            {
+                let instruction =
+                    LendingInstruction::WithdrawObligationCollateralAndRedeemReserveCollateral {
+                        collateral_amount: rng.gen::<u64>(),
+                    };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // update reserve config
+            {
+                let instruction = LendingInstruction::UpdateReserveConfig {
+                    config: ReserveConfig {
+                        optimal_utilization_rate: rng.gen::<u8>(),
+                        max_utilization_rate: rng.gen::<u8>(),
+                        loan_to_value_ratio: rng.gen::<u8>(),
+                        liquidation_bonus: rng.gen::<u8>(),
+                        max_liquidation_bonus: rng.gen::<u8>(),
+                        liquidation_threshold: rng.gen::<u8>(),
+                        max_liquidation_threshold: rng.gen::<u8>(),
+                        min_borrow_rate: rng.gen::<u8>(),
+                        optimal_borrow_rate: rng.gen::<u8>(),
+                        max_borrow_rate: rng.gen::<u8>(),
+                        super_max_borrow_rate: rng.gen::<u64>(),
+                        fees: ReserveFees {
+                            borrow_fee_wad: rng.gen::<u64>(),
+                            flash_loan_fee_wad: rng.gen::<u64>(),
+                            host_fee_percentage: rng.gen::<u8>(),
+                        },
+                        deposit_limit: rng.gen::<u64>(),
+                        borrow_limit: rng.gen::<u64>(),
+                        fee_receiver: Pubkey::new_unique(),
+                        protocol_liquidation_fee: rng.gen::<u8>(),
+                        protocol_take_rate: rng.gen::<u8>(),
+                        added_borrow_weight_bps: rng.gen::<u64>(),
+                        reserve_type: ReserveType::from_u8(rng.gen::<u8>() % 2).unwrap(),
+                        scaled_price_offset_bps: rng.gen(),
+                        extra_oracle_pubkey: if rng.gen_bool(0.5) {
+                            Some(Pubkey::new_unique())
+                        } else {
+                            None
+                        },
+                        attributed_borrow_limit_open: rng.gen(),
+                        attributed_borrow_limit_close: rng.gen(),
+                    },
+                    rate_limiter_config: RateLimiterConfig {
+                        window_duration: rng.gen::<u64>(),
+                        max_outflow: rng.gen::<u64>(),
+                    },
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // liquidate obligation and redeem reserve collateral
+            {
+                let instruction =
+                    LendingInstruction::LiquidateObligationAndRedeemReserveCollateral {
+                        liquidity_amount: rng.gen::<u64>(),
+                    };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // redeem fees
+            {
+                let instruction = LendingInstruction::RedeemFees;
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // flash borrow reserve liquidity
+            {
+                let instruction = LendingInstruction::FlashBorrowReserveLiquidity {
+                    liquidity_amount: rng.gen::<u64>(),
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // flash repay reserve liquidity
+            {
+                let instruction = LendingInstruction::FlashRepayReserveLiquidity {
+                    liquidity_amount: rng.gen::<u64>(),
+                    borrow_instruction_index: rng.gen::<u8>(),
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // forgive debt
+            {
+                let instruction = LendingInstruction::ForgiveDebt {
+                    liquidity_amount: rng.gen::<u64>(),
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+
+            // MarkObligationAsClosable
+            {
+                let instruction = LendingInstruction::SetObligationCloseabilityStatus {
+                    closeable: rng.gen(),
+                };
+
+                let packed = instruction.pack();
+                let unpacked = LendingInstruction::unpack(&packed).unwrap();
+                assert_eq!(instruction, unpacked);
+            }
+        }
     }
 }

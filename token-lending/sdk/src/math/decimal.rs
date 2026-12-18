@@ -26,7 +26,7 @@ construct_uint! {
 }
 
 /// Large decimal values, precise to 18 digits
-#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Eq, Ord)]
+#[derive(Clone, Copy, Default, PartialEq, PartialOrd, Eq, Ord)]
 pub struct Decimal(pub U192);
 
 impl Decimal {
@@ -53,6 +53,16 @@ impl Decimal {
     /// Create scaled decimal from percent value
     pub fn from_percent(percent: u8) -> Self {
         Self(U192::from(percent as u64 * PERCENT_SCALER))
+    }
+
+    /// Create scaled decimal from deca bps value
+    pub fn from_deca_bps(deca_bps: u8) -> Self {
+        Self::from(deca_bps as u64).try_div(1000).unwrap()
+    }
+
+    /// Create scaled decimal from bps value
+    pub fn from_bps(bps: u64) -> Self {
+        Self::from(bps).try_div(10_000).unwrap()
     }
 
     /// Return raw scaled value if it fits within u128
@@ -111,6 +121,12 @@ impl fmt::Display for Decimal {
     }
 }
 
+impl fmt::Debug for Decimal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self)
+    }
+}
+
 impl From<u64> for Decimal {
     fn from(val: u64) -> Self {
         Self(Self::wad() * U192::from(val))
@@ -146,6 +162,12 @@ impl TrySub for Decimal {
                 .checked_sub(rhs.0)
                 .ok_or(LendingError::MathOverflow)?,
         ))
+    }
+}
+
+impl SaturatingSub for Decimal {
+    fn saturating_sub(self, rhs: Self) -> Self {
+        Self(self.0.saturating_sub(rhs.0))
     }
 }
 
@@ -236,6 +258,18 @@ mod test {
     }
 
     #[test]
+    fn test_from_deca_bps() {
+        let left = Decimal::from_deca_bps(250);
+        assert_eq!(left, Decimal::from_percent(25));
+    }
+
+    #[test]
+    fn test_from_bps() {
+        let left = Decimal::from_bps(190000);
+        assert_eq!(left, Decimal::from(19u64));
+    }
+
+    #[test]
     fn test_to_scaled_val() {
         assert_eq!(
             Decimal(U192::from(u128::MAX)).to_scaled_val().unwrap(),
@@ -277,6 +311,18 @@ mod test {
         assert_eq!(
             Decimal::from_scaled_val(1u128).to_string(),
             "0.000000000000000001"
+        );
+    }
+
+    #[test]
+    fn test_saturating_sub() {
+        assert_eq!(
+            Decimal::from(1u64).saturating_sub(Decimal::from(2u64)),
+            Decimal::zero()
+        );
+        assert_eq!(
+            Decimal::from(2u64).saturating_sub(Decimal::from(1u64)),
+            Decimal::one()
         );
     }
 }

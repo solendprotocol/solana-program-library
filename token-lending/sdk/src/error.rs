@@ -1,7 +1,9 @@
 //! Error types
 
 use num_derive::FromPrimitive;
+use num_traits::FromPrimitive;
 use solana_program::{decode_error::DecodeError, program_error::ProgramError};
+use solana_program::{msg, program_error::PrintProgramError};
 use thiserror::Error;
 
 /// Errors that may be returned by the TokenLending program.
@@ -190,6 +192,23 @@ pub enum LendingError {
     /// Deprecated instruction
     #[error("Instruction is deprecated")]
     DeprecatedInstruction,
+    /// Outflow Rate Limit Exceeded
+    #[error("Outflow Rate Limit Exceeded")]
+    OutflowRateLimitExceeded,
+
+    // 55
+    /// Not a whitelisted liquidator
+    #[error("Not a whitelisted liquidator")]
+    NotWhitelistedLiquidator,
+    /// Isolated Tier Asset Violation
+    #[error("Isolated Tier Asset Violation")]
+    IsolatedTierAssetViolation,
+    /// Borrow Attribution Limit Exceeded
+    #[error("Borrow Attribution Limit Exceeded")]
+    BorrowAttributionLimitExceeded,
+    /// Borrow Attribution Limit Not Exceeded
+    #[error("Borrow Attribution Limit Not Exceeded")]
+    BorrowAttributionLimitNotExceeded,
 }
 
 impl From<LendingError> for ProgramError {
@@ -201,5 +220,14 @@ impl From<LendingError> for ProgramError {
 impl<T> DecodeError<T> for LendingError {
     fn type_of() -> &'static str {
         "Lending Error"
+    }
+}
+
+impl PrintProgramError for LendingError {
+    fn print<E>(&self)
+    where
+        E: 'static + std::error::Error + DecodeError<E> + PrintProgramError + FromPrimitive,
+    {
+        msg!(&self.to_string());
     }
 }
