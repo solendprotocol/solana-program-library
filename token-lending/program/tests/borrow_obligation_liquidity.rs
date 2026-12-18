@@ -1,7 +1,9 @@
 #![cfg(feature = "test-bpf")]
 
 use crate::helpers::solend_program_test::*;
+use solana_program::program_pack::Pack;
 use solana_program::pubkey::Pubkey;
+use solana_sdk::account::AccountSharedData;
 use solana_sdk::signature::Signer;
 
 use solend_program::math::TryDiv;
@@ -275,6 +277,96 @@ async fn test_success() {
         },
         "{:#?}",
         obligation_post.account
+    );
+}
+
+#[tokio::test]
+async fn test_owner_fee_to_liquidity_supply_increases_available_amount() {
+    let (
+        mut test,
+        lending_market,
+        usdc_reserve,
+        wsol_reserve,
+        user,
+        obligation,
+        host_fee_receiver,
+        _,
+    ) = setup(&ReserveConfig {
+        fees: ReserveFees {
+            borrow_fee_wad: 100_000_000_000,
+            flash_loan_fee_wad: 0,
+            host_fee_percentage: 20,
+        },
+        ..test_reserve_config()
+    })
+    .await;
+
+    // Fee receiver changes are restricted on permissionless markets, so set the account state
+    // directly (equivalent to initializing the reserve with the liquidity supply as receiver).
+    let mut reserve_account = test
+        .context
+        .banks_client
+        .get_account(wsol_reserve.pubkey)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut reserve = Reserve::unpack(&reserve_account.data).unwrap();
+    reserve.config.fee_receiver = reserve.liquidity.supply_pubkey;
+    Reserve::pack(reserve, &mut reserve_account.data).unwrap();
+    test.context.set_account(
+        &wsol_reserve.pubkey,
+        &AccountSharedData::from(reserve_account),
+    );
+    let wsol_reserve = test.load_account::<Reserve>(wsol_reserve.pubkey).await;
+    let initial_liquidity = wsol_reserve.account.liquidity.available_amount;
+    let balance_checker = BalanceChecker::start(
+        &mut test,
+        &[&usdc_reserve, &user, &wsol_reserve, &host_fee_receiver],
+    )
+    .await;
+
+    lending_market
+        .borrow_obligation_liquidity(
+            &mut test,
+            &wsol_reserve,
+            &obligation,
+            &user,
+            host_fee_receiver.get_account(&wsol_mint::id()),
+            4 * LAMPORTS_PER_SOL,
+        )
+        .await
+        .unwrap();
+
+    let (balance_changes, mint_supply_changes) =
+        balance_checker.find_balance_changes(&mut test).await;
+    let expected_balance_changes = HashSet::from([
+        TokenBalanceChange {
+            token_account: wsol_reserve.account.liquidity.supply_pubkey,
+            mint: wsol_mint::id(),
+            diff: -((4 * LAMPORTS_PER_SOL + 80) as i128),
+        },
+        TokenBalanceChange {
+            token_account: user.get_account(&wsol_mint::id()).unwrap(),
+            mint: wsol_mint::id(),
+            diff: (4 * LAMPORTS_PER_SOL) as i128,
+        },
+        TokenBalanceChange {
+            token_account: host_fee_receiver.get_account(&wsol_mint::id()).unwrap(),
+            mint: wsol_mint::id(),
+            diff: 80,
+        },
+    ]);
+    assert_eq!(balance_changes, expected_balance_changes);
+    assert_eq!(mint_supply_changes, HashSet::new());
+
+    let wsol_reserve_post = test.load_account::<Reserve>(wsol_reserve.pubkey).await;
+    assert_eq!(
+        wsol_reserve_post.account.liquidity.available_amount,
+        initial_liquidity - (4 * LAMPORTS_PER_SOL + 80)
+    );
+    assert_eq!(
+        wsol_reserve_post.account.liquidity.borrowed_amount_wads,
+        Decimal::from(4 * LAMPORTS_PER_SOL + 400)
     );
 }
 

@@ -11,9 +11,11 @@ use helpers::solend_program_test::{
     setup_world, BalanceChecker, Info, SolendProgramTest, TokenBalanceChange, User,
 };
 use solana_program::instruction::{AccountMeta, Instruction};
+use solana_program::program_pack::Pack;
 use solana_program::sysvar;
 use solana_program_test::*;
 use solana_sdk::{
+    account::AccountSharedData,
     instruction::InstructionError,
     pubkey::Pubkey,
     signature::{Keypair, Signer},
@@ -1015,6 +1017,110 @@ async fn test_fail_repay_from_diff_reserve() {
         )) => (),
         _ => panic!("Unexpected error: {:?}", res),
     };
+}
+
+#[tokio::test]
+async fn test_flash_fee_to_liquidity_supply_increases_liquidity() {
+    let (mut test, lending_market, usdc_reserve, user, host_fee_receiver, _) =
+        setup(&ReserveConfig {
+            deposit_limit: u64::MAX,
+            fees: ReserveFees {
+                borrow_fee_wad: 0,
+                host_fee_percentage: 20,
+                flash_loan_fee_wad: 3_000_000_000_000_000,
+            },
+            ..test_reserve_config()
+        })
+        .await;
+
+    // Point the reserve fee receiver at the reserve liquidity supply token account so the
+    // origination fee paid on flash repay should be credited to reserve liquidity. Changing
+    // fee_receiver through update_reserve_config is restricted to the global market owner, so
+    // set the account state directly (equivalent to initializing the reserve with this receiver).
+    let mut reserve_account = test
+        .context
+        .banks_client
+        .get_account(usdc_reserve.pubkey)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut reserve = Reserve::unpack(&reserve_account.data).unwrap();
+    reserve.config.fee_receiver = reserve.liquidity.supply_pubkey;
+    Reserve::pack(reserve, &mut reserve_account.data).unwrap();
+    test.context.set_account(
+        &usdc_reserve.pubkey,
+        &AccountSharedData::from(reserve_account),
+    );
+    let usdc_reserve = test.load_account::<Reserve>(usdc_reserve.pubkey).await;
+    assert_eq!(
+        usdc_reserve.account.config.fee_receiver,
+        usdc_reserve.account.liquidity.supply_pubkey
+    );
+
+    const FLASH_LOAN_AMOUNT: u64 = 1_000 * FRACTIONAL_TO_USDC;
+    const FEE_AMOUNT: u64 = 3_000_000;
+    const HOST_FEE_AMOUNT: u64 = 600_000;
+    const OWNER_FEE_AMOUNT: u64 = FEE_AMOUNT - HOST_FEE_AMOUNT;
+
+    let balance_checker =
+        BalanceChecker::start(&mut test, &[&usdc_reserve, &user, &host_fee_receiver]).await;
+
+    test.process_transaction(
+        &[
+            flash_borrow_reserve_liquidity(
+                solend_program::id(),
+                FLASH_LOAN_AMOUNT,
+                usdc_reserve.account.liquidity.supply_pubkey,
+                user.get_account(&usdc_mint::id()).unwrap(),
+                usdc_reserve.pubkey,
+                lending_market.pubkey,
+            ),
+            flash_repay_reserve_liquidity(
+                solend_program::id(),
+                FLASH_LOAN_AMOUNT,
+                0,
+                user.get_account(&usdc_mint::id()).unwrap(),
+                usdc_reserve.account.liquidity.supply_pubkey,
+                usdc_reserve.account.liquidity.supply_pubkey,
+                host_fee_receiver.get_account(&usdc_mint::id()).unwrap(),
+                usdc_reserve.pubkey,
+                lending_market.pubkey,
+                user.keypair.pubkey(),
+            ),
+        ],
+        Some(&[&user.keypair]),
+    )
+    .await
+    .unwrap();
+
+    let (balance_changes, mint_supply_changes) =
+        balance_checker.find_balance_changes(&mut test).await;
+    let expected_balance_changes = HashSet::from([
+        TokenBalanceChange {
+            token_account: user.get_account(&usdc_mint::id()).unwrap(),
+            mint: usdc_mint::id(),
+            diff: -(FEE_AMOUNT as i128),
+        },
+        TokenBalanceChange {
+            token_account: usdc_reserve.account.liquidity.supply_pubkey,
+            mint: usdc_mint::id(),
+            diff: OWNER_FEE_AMOUNT as i128,
+        },
+        TokenBalanceChange {
+            token_account: host_fee_receiver.get_account(&usdc_mint::id()).unwrap(),
+            mint: usdc_mint::id(),
+            diff: HOST_FEE_AMOUNT as i128,
+        },
+    ]);
+    assert_eq!(balance_changes, expected_balance_changes);
+    assert_eq!(mint_supply_changes, HashSet::new());
+
+    let usdc_reserve_post = test.load_account::<Reserve>(usdc_reserve.pubkey).await;
+    assert_eq!(
+        usdc_reserve_post.account.liquidity.available_amount,
+        usdc_reserve.account.liquidity.available_amount + OWNER_FEE_AMOUNT
+    );
+    assert!(usdc_reserve_post.account.last_update.stale);
 }
 
 // don't explicitly check user_transfer_authority signer
