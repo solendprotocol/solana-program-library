@@ -2,11 +2,11 @@ use lending_state::SolendState;
 
 use serde_json::Value;
 use solana_account_decoder::UiAccountEncoding;
-use solana_client::rpc_config::{RpcProgramAccountsConfig, RpcSendTransactionConfig};
+use solana_client::rpc_config::RpcProgramAccountsConfig;
 use solana_client::{rpc_config::RpcAccountInfoConfig, rpc_filter::RpcFilterType};
 use solana_sdk::bs58;
+use solana_sdk::compute_budget::ComputeBudgetInstruction;
 use solana_sdk::instruction::Instruction;
-use solana_sdk::{commitment_config::CommitmentLevel, compute_budget::ComputeBudgetInstruction};
 use solend_program::{
     instruction::set_lending_market_owner_and_config,
     state::{validate_reserve_config, RateLimiterConfig},
@@ -63,10 +63,13 @@ use {
 use spl_associated_token_account::get_associated_token_address;
 use spl_associated_token_account::instruction::create_associated_token_account;
 
+mod submission;
+
 struct Config {
     rpc_client: RpcClient,
     fee_payer: Box<dyn Signer>,
     lending_program_id: Pubkey,
+    max_retries: Option<usize>,
     verbose: bool,
     dry_run: bool,
 }
@@ -189,6 +192,15 @@ fn main() {
                 .required(true)
                 .default_value(default_lending_program_id)
                 .help("Lending program ID"),
+        )
+        .arg(
+            Arg::with_name("max_retries")
+                .long("max-retries")
+                .value_name("COUNT")
+                .takes_value(true)
+                .validator(is_parsable::<usize>)
+                .global(true)
+                .help("Limit RPC rebroadcasts (0 disables retries, default uses the node policy)"),
         )
         .arg(
             Arg::with_name("verbose")
@@ -1102,6 +1114,7 @@ fn main() {
             rpc_client: RpcClient::new_with_commitment(json_rpc_url, CommitmentConfig::confirmed()),
             fee_payer,
             lending_program_id,
+            max_retries: value_of(&matches, "max_retries"),
             verbose,
             dry_run,
         }
@@ -2575,19 +2588,8 @@ fn send_transaction(
         let result = config.rpc_client.simulate_transaction(&transaction)?;
         println!("Simulate result: {:?}", result);
     } else {
-        let signature = config
-            .rpc_client
-            .send_and_confirm_transaction_with_spinner_and_config(
-                &transaction,
-                CommitmentConfig::confirmed(),
-                RpcSendTransactionConfig {
-                    preflight_commitment: Some(CommitmentLevel::Processed),
-                    skip_preflight: false,
-                    encoding: None,
-                    max_retries: None,
-                    min_context_slot: None,
-                },
-            )?;
+        let signature =
+            submission::send_and_confirm(&config.rpc_client, &transaction, config.max_retries)?;
         println!("Signature: {}", signature);
     }
     Ok(())

@@ -4,6 +4,18 @@ A basic command line interface for initializing lending markets and reserves for
 
 See https://spl.solana.com/token-lending for more details
 
+## RPC retries and confirmation
+
+Use `--max-retries 3` to let the RPC node rebroadcast a signed transaction
+up to three times. Omit the option to use the node's policy or pass
+`--max-retries 0` to disable rebroadcasts. This option has no effect on
+`--dry-run` or Jito bundles.
+
+If the RPC response is lost, the CLI checks the original signature. If the
+outcome is still unknown, check the printed signature before running the
+command again. An expired blockhash alone cannot tell you whether the
+transaction already landed.
+
 ## Install the CLI
 ```shell
 cargo install solend-program-cli
