@@ -9,6 +9,18 @@ See https://spl.solana.com/token-lending for more details
 cargo install solend-program-cli
 ```
 
+## Optional V1 transactions
+
+The default build sends legacy transactions. On clusters supporting V1, build the CLI with a current Rust toolchain from the repository root.
+
+```sh
+cargo build --locked -p solend-program-cli --features transaction-v1
+```
+
+For `liquidate-obligation` and `update-reserve`, pass both `--v1-compute-unit-limit` (1 to 1,400,000) and `--v1-loaded-accounts-bytes` (nonzero) after the subcommand. Choose limits for the accounts and instructions being used. Check the transaction with the global `--dry-run` flag before sending.
+
+The optional `--v1-priority-fee-lamports` is the **total** priority fee in lamports and defaults to zero. Without the V1 flags, the original price of 30,101 micro-lamports per compute unit applies. Preparatory associated token account transactions still use the legacy format.
+
 ## Deploy a lending program (optional)
 
 This is optional! You can simply add your own market and reserves to the existing [on-chain programs](../README.md#on-chain-programs).

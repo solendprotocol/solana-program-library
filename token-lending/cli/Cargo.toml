@@ -8,7 +8,14 @@ name = "solend-program-cli"
 repository = "https://github.com/solendprotocol/solana-program-library"
 version = "2.0.2"
 
+[features]
+transaction-v1 = ["dep:solana-message", "dep:solana-transaction", "dep:wincode", "dep:serde"]
+
 [dependencies]
+solana-message = { version = "4.6", features = ["wincode"], optional = true }
+solana-transaction = { version = "4.3", features = ["wincode"], optional = true }
+wincode = { version = "0.6.3", optional = true }
+serde = { version = "1", optional = true }
 clap = "=2.34.0"
 solana-clap-utils = "1.14.10"
 solana-cli-config = "1.14.10"

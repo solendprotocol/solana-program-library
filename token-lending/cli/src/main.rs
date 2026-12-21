@@ -21,6 +21,8 @@ use solend_sdk::{
 };
 
 mod lending_state;
+#[cfg(feature = "transaction-v1")]
+mod v1;
 
 use {
     clap::{
@@ -69,6 +71,8 @@ struct Config {
     lending_program_id: Pubkey,
     verbose: bool,
     dry_run: bool,
+    #[cfg(feature = "transaction-v1")]
+    v1: Option<v1::Options>,
 }
 
 /// Reserve config with optional fields
@@ -143,6 +147,13 @@ type CommandResult = Result<(), Error>;
 const PYTH_PROGRAM_ID: &str = "gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s";
 // const SWITCHBOARD_PROGRAM_ID: &str = "DtmE9D2CSB4L5D6A15mraeEjrGMm6auWVzgaD8hK2tZM";
 const SWITCHBOARD_PROGRAM_ID_DEV: &str = "7azgmy1pFXHikv36q1zZASvFq5vFa39TT9NweVugKKTU";
+
+fn priced_command(name: &'static str) -> App<'static, 'static> {
+    let command = SubCommand::with_name(name);
+    #[cfg(feature = "transaction-v1")]
+    let command = v1::add_options(command);
+    command
+}
 
 fn main() {
     solana_logger::setup_with_default("solana=info");
@@ -291,7 +302,7 @@ fn main() {
                 ),
         )
         .subcommand(
-            SubCommand::with_name("liquidate-obligation")
+            priced_command("liquidate-obligation")
                 .about("Liquidate Obligation and redeem reserve collateral")
                 // @TODO: use is_valid_signer
                 .arg(
@@ -769,7 +780,7 @@ fn main() {
                 )
         )
         .subcommand(
-            SubCommand::with_name("update-reserve")
+            priced_command("update-reserve")
                 .about("Update a reserve config")
                 .arg(
                     Arg::with_name("reserve")
@@ -1104,6 +1115,8 @@ fn main() {
             lending_program_id,
             verbose,
             dry_run,
+            #[cfg(feature = "transaction-v1")]
+            v1: matches.subcommand().1.and_then(v1::Options::parse),
         }
     };
 
@@ -1653,7 +1666,7 @@ fn command_liquidate_obligation(
         &withdraw_reserve_state.liquidity.mint_pubkey,
     );
 
-    let mut instructions = vec![ComputeBudgetInstruction::set_compute_unit_price(30101)];
+    let mut instructions = Vec::new();
 
     // refresh all reserves
     instructions.extend(reserves.iter().map(|(pubkey, reserve)| {
@@ -1691,20 +1704,7 @@ fn command_liquidate_obligation(
         config.fee_payer.pubkey(),
     ));
 
-    let recent_blockhash = config.rpc_client.get_latest_blockhash()?;
-    let transaction = Transaction::new(
-        &vec![config.fee_payer.as_ref()],
-        Message::new_with_blockhash(
-            &instructions,
-            Some(&config.fee_payer.pubkey()),
-            &recent_blockhash,
-        ),
-        recent_blockhash,
-    );
-
-    send_transaction(config, transaction)?;
-
-    Ok(())
+    send_priced_transaction(config, instructions, &[config.fee_payer.as_ref()])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2367,38 +2367,25 @@ fn command_update_reserve(
         return Ok(());
     }
 
-    let recent_blockhash = config.rpc_client.get_latest_blockhash()?;
-
-    let message = Message::new_with_blockhash(
-        &[
-            ComputeBudgetInstruction::set_compute_unit_price(30101),
-            update_reserve_config(
-                config.lending_program_id,
-                reserve.config,
-                RateLimiterConfig {
-                    window_duration: reserve.rate_limiter.config.window_duration,
-                    max_outflow: reserve.rate_limiter.config.max_outflow,
-                },
-                reserve_pubkey,
-                lending_market_pubkey,
-                lending_market_owner_keypair.pubkey(),
-                new_pyth_product_pubkey,
-                reserve.liquidity.pyth_oracle_pubkey,
-                reserve.liquidity.switchboard_oracle_pubkey,
-            ),
-        ],
-        Some(&config.fee_payer.pubkey()),
-        &recent_blockhash,
+    let instruction = update_reserve_config(
+        config.lending_program_id,
+        reserve.config,
+        RateLimiterConfig {
+            window_duration: reserve.rate_limiter.config.window_duration,
+            max_outflow: reserve.rate_limiter.config.max_outflow,
+        },
+        reserve_pubkey,
+        lending_market_pubkey,
+        lending_market_owner_keypair.pubkey(),
+        new_pyth_product_pubkey,
+        reserve.liquidity.pyth_oracle_pubkey,
+        reserve.liquidity.switchboard_oracle_pubkey,
     );
-
-    let transaction = Transaction::new(
-        &vec![config.fee_payer.as_ref(), &lending_market_owner_keypair],
-        message,
-        recent_blockhash,
-    );
-
-    send_transaction(config, transaction)?;
-    Ok(())
+    send_priced_transaction(
+        config,
+        vec![instruction],
+        &[config.fee_payer.as_ref(), &lending_market_owner_keypair],
+    )
 }
 
 // HELPERS
@@ -2567,9 +2554,28 @@ fn send_transactions_to_jito(
     Ok(())
 }
 
+fn send_priced_transaction(
+    config: &Config,
+    mut instructions: Vec<Instruction>,
+    signers: &[&dyn Signer],
+) -> CommandResult {
+    let blockhash = config.rpc_client.get_latest_blockhash()?;
+    let payer = config.fee_payer.pubkey();
+    #[cfg(feature = "transaction-v1")]
+    if let Some(options) = &config.v1 {
+        let tx = options.build(&payer, instructions, blockhash, signers)?;
+        return Ok(send_transaction(config, tx)?);
+    }
+
+    instructions.insert(0, ComputeBudgetInstruction::set_compute_unit_price(30101));
+    let message = Message::new_with_blockhash(&instructions, Some(&payer), &blockhash);
+    send_transaction(config, Transaction::new(signers, message, blockhash))?;
+    Ok(())
+}
+
 fn send_transaction(
     config: &Config,
-    transaction: Transaction,
+    transaction: impl solana_client::rpc_client::SerializableTransaction,
 ) -> solana_client::client_error::Result<()> {
     if config.dry_run {
         let result = config.rpc_client.simulate_transaction(&transaction)?;
