@@ -367,6 +367,14 @@ fn main() {
         .subcommand(
             SubCommand::with_name("redeem-collateral")
                 .about("Redeem ctokens for tokens")
+                .arg(
+                    Arg::with_name("max-priority-fee-lamports")
+                        .long("max-priority-fee-lamports")
+                        .value_name("LAMPORTS")
+                        .takes_value(true)
+                        .validator(is_parsable::<u64>)
+                        .help("Simulate redemption and bid up to this total priority fee (default: 0)"),
+                )
                 // @TODO: use is_valid_signer
                 .arg(
                     Arg::with_name("redeem-reserve")
@@ -1193,7 +1201,12 @@ fn main() {
             let redeem_reserve = pubkey_of(arg_matches, "redeem-reserve").unwrap();
             let collateral_amount = value_of(arg_matches, "collateral-amount").unwrap();
 
-            command_redeem_collateral(&config, &redeem_reserve, collateral_amount)
+            command_redeem_collateral(
+                &config,
+                &redeem_reserve,
+                collateral_amount,
+                value_of(arg_matches, "max-priority-fee-lamports"),
+            )
         }
         ("add-reserve", Some(arg_matches)) => {
             let lending_market_owner_keypair =
@@ -1487,11 +1500,14 @@ fn command_create_lending_market(
     Ok(())
 }
 
+mod redeem;
+
 #[allow(clippy::too_many_arguments)]
 fn command_redeem_collateral(
     config: &Config,
     redeem_reserve_pubkey: &Pubkey,
     collateral_amount: u64,
+    max_priority_fee_lamports: Option<u64>,
 ) -> CommandResult {
     let redeem_reserve = {
         let data = config
@@ -1506,33 +1522,36 @@ fn command_redeem_collateral(
     let dest_ata =
         get_or_create_associated_token_address(config, &redeem_reserve.liquidity.mint_pubkey);
 
+    let payer = config.fee_payer.pubkey();
+    let instructions = redeem::budget_instructions(
+        &config.rpc_client,
+        &payer,
+        &[
+            refresh_reserve(
+                config.lending_program_id,
+                *redeem_reserve_pubkey,
+                redeem_reserve.liquidity.pyth_oracle_pubkey,
+                redeem_reserve.liquidity.switchboard_oracle_pubkey,
+                None,
+            ),
+            redeem_reserve_collateral(
+                config.lending_program_id,
+                collateral_amount,
+                source_ata,
+                dest_ata,
+                *redeem_reserve_pubkey,
+                redeem_reserve.collateral.mint_pubkey,
+                redeem_reserve.liquidity.supply_pubkey,
+                redeem_reserve.lending_market,
+                payer,
+            ),
+        ],
+        max_priority_fee_lamports,
+    )?;
     let recent_blockhash = config.rpc_client.get_latest_blockhash()?;
     let transaction = Transaction::new(
-        &vec![config.fee_payer.as_ref()],
-        Message::new_with_blockhash(
-            &[
-                refresh_reserve(
-                    config.lending_program_id,
-                    *redeem_reserve_pubkey,
-                    redeem_reserve.liquidity.pyth_oracle_pubkey,
-                    redeem_reserve.liquidity.switchboard_oracle_pubkey,
-                    None,
-                ),
-                redeem_reserve_collateral(
-                    config.lending_program_id,
-                    collateral_amount,
-                    source_ata,
-                    dest_ata,
-                    *redeem_reserve_pubkey,
-                    redeem_reserve.collateral.mint_pubkey,
-                    redeem_reserve.liquidity.supply_pubkey,
-                    redeem_reserve.lending_market,
-                    config.fee_payer.pubkey(),
-                ),
-            ],
-            Some(&config.fee_payer.pubkey()),
-            &recent_blockhash,
-        ),
+        &[config.fee_payer.as_ref()],
+        Message::new_with_blockhash(&instructions, Some(&payer), &recent_blockhash),
         recent_blockhash,
     );
 

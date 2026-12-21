@@ -48,6 +48,20 @@ solend-program \
 ```
 Note the lending market pubkey (e.g. `7uX9ywsk1X2j6wLoywMDVQLNWAqhDpVqZzL4qm4CuMMT`). You'll use this to add reserves.
 
+## Redeem collateral with a priority fee
+
+On `redeem-collateral`, use `--max-priority-fee-lamports 1000` to bid up to
+1,000 lamports for the redemption. This cap excludes the base fee and any
+separate transactions that create token accounts. Omit the option or pass
+zero to keep the original transaction and skip the extra simulation.
+
+For a positive cap, the CLI simulates the reserve refresh and redemption
+together before signing. The RPC must support `replaceRecentBlockhash` on
+`simulateTransaction`. The CLI adds 10% to the measured compute units, up to
+1,400,000, and rounds the price per unit down to stay within the cap.
+If simulation fails, the estimate is missing or invalid, or the price cannot
+be represented, the CLI stops before sending the redemption.
+
 ## Add a reserve to your market
 
 A reserve is a liquidity pool that can be deposited into, borrowed from, and optionally used as collateral for borrows.
